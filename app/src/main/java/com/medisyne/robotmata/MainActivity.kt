@@ -47,6 +47,7 @@ import java.net.DatagramSocket
 import java.net.InetAddress
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.abs
 import kotlin.math.hypot
 
 class MainActivity : AppCompatActivity() {
@@ -60,27 +61,33 @@ class MainActivity : AppCompatActivity() {
     private val esp32Port = 4210
 
     // Parameter tracking & gestur
-    private val toggleCooldownMs = 2500L     // Jeda dua arah setelah Lock / Unlock
-    private val palmHoldConfirmMs = 350L     // Tahan 5 jari minimal 0.35 detik saat UNLOCKED
+    private val toggleCooldownMs = 2200L     // Jeda dua arah setelah Lock / Unlock
+    private val palmHoldConfirmMs = 300L     // Tahan 5 jari minimal 0.30 detik saat UNLOCKED
     private val targetLostTimeoutMs = 1800L  // Lepas kunci otomatis jika target hilang > 1.8 detik
-    private val emaAlpha = 0.80f             // Smoothing horizontal lebih sigap
+    private val emaAlpha = 0.75f             // Smoothing horizontal stabil & sigap
 
-    // Filter jarak ringan: Median 3 frame + Hysteresis 6% (tanpa EMA & tanpa debounce berlapis)
+    // Parameter kembali ke posisi sebelumnya saat target hilang
+    private val maxReturnDurationMs = 1400L  // Batas maksimum waktu putar balik
+    private val minReturnBalanceToMove = 0.18f
+
+    // Filter jarak: Median 3 frame + Hysteresis 5%
     private val widthMedianWindow = 3
-    private val distanceHysteresisGap = 0.06f
+    private val distanceHysteresisGap = 0.05f
+    private val minSeekStopPercent = 10
+    private val maxSeekStopPercent = 75
 
     // Interval cek gestur asinkron saat LOCKED (tidak memblokir pelacakan)
-    private val lockedGestureIdleIntervalMs = 400L
-    private val lockedGestureActiveIntervalMs = 150L
+    private val lockedGestureIdleIntervalMs = 450L
+    private val lockedGestureActiveIntervalMs = 180L
     private val udpHeartbeatMs = 120L
 
     // Batas hysteresis horizontal (rasio 0.0 - 1.0)
-    private val enterLeftRatio = 0.28f
-    private val exitLeftRatio = 0.40f
-    private val enterRightRatio = 0.72f
-    private val exitRightRatio = 0.60f
+    private val enterLeftRatio = 0.30f
+    private val exitLeftRatio = 0.42f
+    private val enterRightRatio = 0.70f
+    private val exitRightRatio = 0.58f
 
-    @Volatile private var stopWidthPercent = 45
+    @Volatile private var stopWidthPercent = 28
     @Volatile private var currentMode = "BROADCAST"
     @Volatile private var manualIp = "192.168.4.1"
 
@@ -93,10 +100,17 @@ class MainActivity : AppCompatActivity() {
     private var lastTargetY = 0f
     private var lastTargetBox: RectF? = null
     private var lastTargetSeenTime = 0L
+    private var lastFrameProcessTime = 0L
     private var smoothedCenterX: Float? = null
     private var currentTurnState = "CENTER"
 
-    // State filter jarak ringan
+    // Jejak putaran untuk kembali ke posisi sebelumnya (positif = pernah belok KANAN, negatif = KIRI)
+    private var netTurnBalance = 0f
+    private var isReturningHome = false
+    private var returnCommand = "DIAM"
+    private var returnUntilTime = 0L
+
+    // State filter jarak
     private val widthHistory = ArrayDeque<Float>(widthMedianWindow)
     private var isDistanceStopped = false
 
@@ -170,7 +184,8 @@ class MainActivity : AppCompatActivity() {
         currentMode = prefs.getString(keyMode, "BROADCAST") ?: "BROADCAST"
         manualIp = prefs.getString(keyManualIp, "192.168.4.1") ?: "192.168.4.1"
         customVideoPath = prefs.getString(keyCustomVideoPath, null)
-        stopWidthPercent = prefs.getInt(keyStopWidthPercent, 45).coerceIn(20, 90)
+        stopWidthPercent = prefs.getInt(keyStopWidthPercent, 28)
+            .coerceIn(minSeekStopPercent, maxSeekStopPercent)
 
         toneGenerator = try {
             ToneGenerator(AudioManager.STREAM_MUSIC, 85)
@@ -189,6 +204,12 @@ class MainActivity : AppCompatActivity() {
         } else {
             requestPermissionLauncher.launch(Manifest.permission.CAMERA)
         }
+    }
+
+    private fun formatDistanceLabel(widthPct: Int, stopPct: Int): String {
+        val resumePct = (stopPct - (distanceHysteresisGap * 100).toInt()).coerceAtLeast(5)
+        val lebarStr = if (widthPct >= 0) "$widthPct%" else "-"
+        return "Lebar: $lebarStr | Stop >= $stopPct% | Maju < $resumePct%"
     }
 
     private fun buildUi() {
@@ -224,23 +245,20 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, 2, 0, 10)
         }
 
-        val initialResumePct = (stopWidthPercent - (distanceHysteresisGap * 100).toInt()).coerceAtLeast(10)
         distanceInfoText = TextView(this).apply {
-            text = "Lebar: - | Stop: $stopWidthPercent% | Jalan lagi: $initialResumePct%"
+            text = formatDistanceLabel(-1, stopWidthPercent)
             textSize = 13f
             setPadding(0, 4, 0, 4)
         }
 
         seekStopDistance = SeekBar(this).apply {
-            max = 70
-            progress = stopWidthPercent - 20
+            max = maxSeekStopPercent - minSeekStopPercent
+            progress = stopWidthPercent - minSeekStopPercent
             setPadding(0, 4, 0, 12)
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
-                    stopWidthPercent = progress + 20
-                    val resumePct = (stopWidthPercent - (distanceHysteresisGap * 100).toInt()).coerceAtLeast(10)
-                    distanceInfoText.text =
-                        "Lebar: - | Stop: $stopWidthPercent% | Jalan lagi: $resumePct%"
+                    stopWidthPercent = progress + minSeekStopPercent
+                    distanceInfoText.text = formatDistanceLabel(-1, stopWidthPercent)
                 }
 
                 override fun onStartTrackingTouch(seekBar: SeekBar?) {}
@@ -257,6 +275,8 @@ class MainActivity : AppCompatActivity() {
             text = "Lepas Kunci Target (Manual)"
             setOnClickListener {
                 cameraExecutor.execute {
+                    cancelReturnHome()
+                    netTurnBalance = 0f
                     unlockTarget(playBeep = true, requireRelease = false)
                     sendUdp("DIAM", activeTargetIp(), currentMode == "BROADCAST")
                     lastSentCommand = "DIAM"
@@ -475,8 +495,8 @@ class MainActivity : AppCompatActivity() {
                         .build()
                 )
                 .setRunningMode(RunningMode.IMAGE)
-                .setScoreThreshold(0.35f)
-                .setMaxResults(5)
+                .setScoreThreshold(0.45f)
+                .setMaxResults(4)
                 .build()
             objectDetector = ObjectDetector.createFromOptions(this, detectorOptions)
         } catch (e: Exception) {
@@ -491,7 +511,7 @@ class MainActivity : AppCompatActivity() {
                         .build()
                 )
                 .setRunningMode(RunningMode.IMAGE)
-                .setNumHands(2)
+                .setNumHands(1)
                 .setMinHandDetectionConfidence(0.5f)
                 .setMinHandPresenceConfidence(0.5f)
                 .setMinTrackingConfidence(0.5f)
@@ -511,7 +531,7 @@ class MainActivity : AppCompatActivity() {
                 .build()
 
             val analysis = ImageAnalysis.Builder()
-                .setTargetResolution(Size(640, 480))
+                .setTargetResolution(Size(480, 360))
                 .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                 .build()
 
@@ -530,14 +550,67 @@ class MainActivity : AppCompatActivity() {
         }, ContextCompat.getMainExecutor(this))
     }
 
+    private fun cancelReturnHome() {
+        isReturningHome = false
+        returnCommand = "DIAM"
+        returnUntilTime = 0L
+    }
+
+    private fun startReturnHomeIfNeeded(now: Long): Boolean {
+        val absBalance = abs(netTurnBalance)
+        if (absBalance < minReturnBalanceToMove) {
+            netTurnBalance = 0f
+            cancelReturnHome()
+            return false
+        }
+
+        // Jika sebelumnya banyak belok KANAN (+), balik ke KIRI (-), dan sebaliknya
+        returnCommand = if (netTurnBalance > 0f) "KIRI" else "KANAN"
+        val scaledMs = (absBalance * 1200f).toLong().coerceIn(250L, maxReturnDurationMs)
+        returnUntilTime = now + scaledMs
+        isReturningHome = true
+        netTurnBalance = 0f
+        return true
+    }
+
+    private fun updateTurnBalance(command: String, dtSec: Float) {
+        if (dtSec <= 0f) return
+        val clampedDt = dtSec.coerceAtMost(0.25f)
+        when (command) {
+            "KANAN" -> netTurnBalance = (netTurnBalance + clampedDt).coerceIn(-2.0f, 2.0f)
+            "KIRI" -> netTurnBalance = (netTurnBalance - clampedDt).coerceIn(-2.0f, 2.0f)
+            else -> {
+                // Peluruhan ringan saat tidak belok agar posisi acuan tetap realistis
+                val decay = clampedDt * 0.25f
+                netTurnBalance = if (abs(netTurnBalance) <= decay) {
+                    0f
+                } else {
+                    netTurnBalance - Math.copySign(decay, netTurnBalance)
+                }
+            }
+        }
+    }
+
     private fun processFrame(imageProxy: ImageProxy) {
         val now = System.currentTimeMillis()
+        val dtSec = if (lastFrameProcessTime > 0L) (now - lastFrameProcessTime) / 1000f else 0f
+        lastFrameProcessTime = now
+
+        var rawBitmap: Bitmap? = null
+        var prepared: Bitmap? = null
+        var dispatchedAsyncCrop = false
+
         try {
-            val bitmap = imageProxy.toBitmap()
-            val prepared = rotateAndMirrorFrontCamera(
-                bitmap,
+            rawBitmap = imageProxy.toBitmap()
+            prepared = rotateAndMirrorFrontCamera(
+                rawBitmap,
                 imageProxy.imageInfo.rotationDegrees.toFloat()
             )
+            if (prepared !== rawBitmap && !rawBitmap.isRecycled) {
+                rawBitmap.recycle()
+                rawBitmap = null
+            }
+
             val mpImage = BitmapImageBuilder(prepared).build()
             val width = prepared.width.toFloat()
             val height = prepared.height.toFloat()
@@ -570,6 +643,7 @@ class MainActivity : AppCompatActivity() {
                         val personBoxes = detectPersonBoxes(mpImage)
                         val matched = findPersonForPalm(openPalms, personBoxes, width, height)
                         if (matched != null) {
+                            cancelReturnHome()
                             lockTarget(matched, width, now)
                             lockStatusMsg = "Status: LOCKED (target dikunci!)"
                         } else {
@@ -582,29 +656,39 @@ class MainActivity : AppCompatActivity() {
                     palmHoldStartTime = 0L
                     lockStatusMsg = "Status: UNLOCKED (tunjukkan 5 jari untuk mengunci)"
                 }
+
+                // Jika sedang dalam fase kembali ke posisi sebelumnya setelah target hilang
+                if (isReturningHome) {
+                    if (now < returnUntilTime) {
+                        command = returnCommand
+                        val sisaBalik = ((returnUntilTime - now) / 1000f)
+                        lockStatusMsg = String.format("Status: Kembali ke posisi awal (%.1f dtk)", sisaBalik)
+                    } else {
+                        cancelReturnHome()
+                        command = "DIAM"
+                    }
+                }
             } else {
                 // === MODE MENGIKUTI (LOCKED) ===
-                // ObjectDetector jalan penuh tanpa pernah berhenti menunggu GestureRecognizer
                 val personBoxes = detectPersonBoxes(mpImage)
                 val trackedBox = matchLockedPerson(personBoxes, width)
 
                 if (trackedBox != null) {
+                    cancelReturnHome()
                     lastTargetBox = RectF(trackedBox)
                     lastTargetX = trackedBox.centerX()
                     lastTargetY = trackedBox.centerY()
                     lastTargetSeenTime = now
 
-                    // Kirim crop ke thread terpisah untuk cek 5 jari secara asinkron
                     val checkInterval = if (consecutivePalmCount > 0 || waitingHandRelease) {
                         lockedGestureActiveIntervalMs
                     } else {
                         lockedGestureIdleIntervalMs
                     }
                     if (now - lastGestureDispatchTime >= checkInterval) {
-                        dispatchAsyncGestureCheck(prepared, trackedBox, now)
+                        dispatchedAsyncCrop = dispatchAsyncGestureCheck(prepared, trackedBox, now)
                     }
 
-                    // Evaluasi hasil deteksi gestur asinkron
                     var unlockedNow = false
                     if (waitingHandRelease) {
                         if (lastGestureResultTime > lastToggleTime && consecutivePalmCount == 0) {
@@ -621,7 +705,6 @@ class MainActivity : AppCompatActivity() {
                         command = "DIAM"
                         lockStatusMsg = "Status: UNLOCKED (dibuka dengan 5 jari)"
                     } else {
-                        // 1. Posisi horizontal: EMA 0.8 + Hysteresis
                         val rawX = trackedBox.centerX()
                         val smoothX = smoothedCenterX?.let { emaAlpha * rawX + (1f - emaAlpha) * it } ?: rawX
                         smoothedCenterX = smoothX
@@ -645,9 +728,10 @@ class MainActivity : AppCompatActivity() {
                             }
                         }
 
-                        // 2. Jarak: Median 3 frame + Hysteresis 6% (instan, tanpa EMA/debounce)
                         val rawWidthRatio = trackedBox.width() / width
-                        val medianWidth = updateMedianWidth(rawWidthRatio)
+                        val rawHeightRatio = trackedBox.height() / height
+                        val effectiveSizeRatio = maxOf(rawWidthRatio, rawHeightRatio * 0.55f)
+                        val medianWidth = updateMedianWidth(effectiveSizeRatio)
                         widthRatioPercent = (medianWidth * 100).toInt()
                         updateDistanceStopState(medianWidth)
 
@@ -657,6 +741,8 @@ class MainActivity : AppCompatActivity() {
                             isDistanceStopped -> "DIAM"
                             else -> "MAJU"
                         }
+
+                        updateTurnBalance(command, dtSec)
 
                         lockStatusMsg = if (!waitingHandRelease && consecutivePalmCount > 0) {
                             "Status: LOCKED (menahan 5 jari untuk unlock...)"
@@ -669,8 +755,14 @@ class MainActivity : AppCompatActivity() {
                     val lostMs = now - lastTargetSeenTime
                     if (lostMs > targetLostTimeoutMs) {
                         unlockTarget(playBeep = true, requireRelease = false)
-                        command = "DIAM"
-                        lockStatusMsg = "Status: UNLOCKED (target keluar frame)"
+                        if (startReturnHomeIfNeeded(now)) {
+                            command = returnCommand
+                            val sisaBalik = ((returnUntilTime - now) / 1000f)
+                            lockStatusMsg = String.format("Status: Target hilang, kembali (%.1f dtk)", sisaBalik)
+                        } else {
+                            command = "DIAM"
+                            lockStatusMsg = "Status: UNLOCKED (target keluar frame)"
+                        }
                     } else {
                         command = "DIAM"
                         val sisa = ((targetLostTimeoutMs - lostMs) / 1000f)
@@ -679,7 +771,6 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
-            // Kirim UDP seketika saat perintah berubah, atau heartbeat tiap 120 ms
             val targetIp = activeTargetIp()
             val useBroadcast = currentMode == "BROADCAST"
             if (command != lastSentCommand || now - lastUdpSendTime >= udpHeartbeatMs) {
@@ -689,22 +780,24 @@ class MainActivity : AppCompatActivity() {
             }
 
             val currentStopPct = stopWidthPercent
-            val currentResumePct = (currentStopPct - (distanceHysteresisGap * 100).toInt()).coerceAtLeast(10)
+            val currentWidthPct = widthRatioPercent
             runOnUiThread {
                 statusText.text = "Perintah: $command"
                 lockInfoText.text = lockStatusMsg
                 targetInfoText.text = "Target: $targetIp:$esp32Port ($currentMode)"
-                distanceInfoText.text = if (widthRatioPercent >= 0) {
-                    "Lebar: $widthRatioPercent% | Stop: $currentStopPct% | Jalan lagi: $currentResumePct%"
-                } else {
-                    "Lebar: - | Stop: $currentStopPct% | Jalan lagi: $currentResumePct%"
-                }
+                distanceInfoText.text = formatDistanceLabel(currentWidthPct, currentStopPct)
             }
         } catch (e: Exception) {
             runOnUiThread {
                 statusText.text = "Error proses frame: ${e.message}"
             }
         } finally {
+            if (!dispatchedAsyncCrop && prepared != null && !prepared.isRecycled) {
+                prepared.recycle()
+            }
+            if (rawBitmap != null && !rawBitmap.isRecycled) {
+                rawBitmap.recycle()
+            }
             imageProxy.close()
         }
     }
@@ -720,10 +813,10 @@ class MainActivity : AppCompatActivity() {
 
     private fun updateDistanceStopState(medianWidth: Float) {
         val stopRatio = stopWidthPercent / 100f
-        val resumeRatio = (stopRatio - distanceHysteresisGap).coerceAtLeast(0.10f)
+        val resumeRatio = (stopRatio - distanceHysteresisGap).coerceAtLeast(0.05f)
 
         isDistanceStopped = if (isDistanceStopped) {
-            medianWidth > resumeRatio
+            medianWidth >= resumeRatio
         } else {
             medianWidth >= stopRatio
         }
@@ -749,17 +842,17 @@ class MainActivity : AppCompatActivity() {
         return Bitmap.createBitmap(prepared, left, top, cropW, cropH)
     }
 
-    private fun dispatchAsyncGestureCheck(prepared: Bitmap, box: RectF, now: Long) {
-        if (!isGestureBusy.compareAndSet(false, true)) return
+    private fun dispatchAsyncGestureCheck(prepared: Bitmap, box: RectF, now: Long): Boolean {
+        if (!isGestureBusy.compareAndSet(false, true)) return false
         lastGestureDispatchTime = now
 
         val cropped = cropTargetBitmap(prepared, box)
         if (cropped == null) {
             isGestureBusy.set(false)
-            return
+            return false
         }
 
-        try {
+        return try {
             gestureExecutor.execute {
                 try {
                     val cropMpImage = BitmapImageBuilder(cropped).build()
@@ -779,11 +872,22 @@ class MainActivity : AppCompatActivity() {
                 } catch (_: Exception) {
                     // Abaikan error sementara
                 } finally {
+                    if (!cropped.isRecycled) {
+                        cropped.recycle()
+                    }
+                    if (!prepared.isRecycled) {
+                        prepared.recycle()
+                    }
                     isGestureBusy.set(false)
                 }
             }
+            true
         } catch (_: Exception) {
+            if (!cropped.isRecycled) {
+                cropped.recycle()
+            }
             isGestureBusy.set(false)
+            false
         }
     }
 
@@ -834,7 +938,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val nearest = personBoxes.minByOrNull { hypot(it.centerX() - px, it.centerY() - py) }
-        if (nearest != null && hypot(nearest.centerX() - px, nearest.centerY() - py) <= width * 0.40f) {
+        if (nearest != null && hypot(nearest.centerX() - px, nearest.centerY() - py) <= width * 0.45f) {
             return nearest
         }
         return null
@@ -847,8 +951,8 @@ class MainActivity : AppCompatActivity() {
         width: Float,
         height: Float
     ): Boolean {
-        val marginX = maxOf(box.width() * 0.18f, width * 0.06f)
-        val marginY = maxOf(box.height() * 0.12f, height * 0.06f)
+        val marginX = maxOf(box.width() * 0.20f, width * 0.08f)
+        val marginY = maxOf(box.height() * 0.15f, height * 0.08f)
         return px >= (box.left - marginX) &&
             px <= (box.right + marginX) &&
             py >= (box.top - marginY) &&
@@ -858,7 +962,7 @@ class MainActivity : AppCompatActivity() {
     private fun matchLockedPerson(personBoxes: List<RectF>, width: Float): RectF? {
         if (personBoxes.isEmpty()) return null
         val refBox = lastTargetBox
-        val maxJump = maxOf(width * 0.38f, (refBox?.width() ?: 0f) * 0.9f)
+        val maxJump = maxOf(width * 0.42f, (refBox?.width() ?: 0f) * 1.0f)
 
         var bestBox: RectF? = null
         var bestDist = Float.MAX_VALUE
@@ -880,6 +984,7 @@ class MainActivity : AppCompatActivity() {
         smoothedCenterX = box.centerX()
         lastTargetSeenTime = now
         currentTurnState = "CENTER"
+        netTurnBalance = 0f
 
         val initialWidthRatio = box.width() / frameWidth
         widthHistory.clear()
