@@ -47,6 +47,7 @@ import java.net.DatagramSocket
 import java.net.InetAddress
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.abs
 import kotlin.math.hypot
 
 class MainActivity : AppCompatActivity() {
@@ -65,9 +66,9 @@ class MainActivity : AppCompatActivity() {
     private val targetLostTimeoutMs = 1800L  // Lepas kunci otomatis jika target hilang > 1.8 detik
     private val emaAlpha = 0.75f             // Smoothing horizontal stabil & sigap
 
-    // Parameter mundur kembali ke posisi sebelumnya saat target hilang
-    private val maxReverseDurationMs = 1500L // Batas maksimum waktu mundur balik
-    private val minForwardBalanceToReverse = 0.20f
+    // Parameter kembali ke posisi semula saat target hilang / lepas lock
+    private val maxReverseDurationMs = 3500L
+    private val minForwardBalanceToReverse = 0.15f
 
     // Filter jarak: Median 3 frame + Hysteresis 5%
     private val widthMedianWindow = 3
@@ -97,16 +98,21 @@ class MainActivity : AppCompatActivity() {
     private var isLocked = false
     private var lastTargetX = 0f
     private var lastTargetY = 0f
+    private var lastTargetWidth = 0f
+    private var lastTargetHeight = 0f
     private var lastTargetBox: RectF? = null
     private var lastTargetSeenTime = 0L
     private var lastFrameProcessTime = 0L
     private var smoothedCenterX: Float? = null
     private var currentTurnState = "CENTER"
 
-    // Jejak maju untuk mundur kembali ke posisi sebelumnya
+    // Jejak maju & belok untuk kembali ke posisi semula
     private var netForwardBalance = 0f
+    private var netTurnBalance = 0f
     private var isReversingHome = false
     private var reverseUntilTime = 0L
+    private var reverseTurnUntilTime = 0L
+    private var reverseTurnCommand = "DIAM"
 
     // State filter jarak
     private val widthHistory = ArrayDeque<Float>(widthMedianWindow)
@@ -273,15 +279,28 @@ class MainActivity : AppCompatActivity() {
             text = "Lepas Kunci Target (Manual)"
             setOnClickListener {
                 cameraExecutor.execute {
-                    cancelReverseHome()
-                    netForwardBalance = 0f
+                    val now = System.currentTimeMillis()
                     unlockTarget(playBeep = true, requireRelease = false)
-                    sendUdp("DIAM", activeTargetIp(), currentMode == "BROADCAST")
-                    lastSentCommand = "DIAM"
-                    lastUdpSendTime = System.currentTimeMillis()
+                    val startedReverse = startReverseHomeIfNeeded(now)
+                    val initialCmd = if (startedReverse) {
+                        if (now < reverseTurnUntilTime && reverseTurnCommand != "DIAM") {
+                            reverseTurnCommand
+                        } else {
+                            "MUNDUR"
+                        }
+                    } else {
+                        "DIAM"
+                    }
+                    sendUdp(initialCmd, activeTargetIp(), currentMode == "BROADCAST")
+                    lastSentCommand = initialCmd
+                    lastUdpSendTime = now
                     runOnUiThread {
-                        statusText.text = "Perintah: DIAM"
-                        lockInfoText.text = "Status: UNLOCKED (direset manual)"
+                        statusText.text = "Perintah: $initialCmd"
+                        lockInfoText.text = if (startedReverse) {
+                            "Status: UNLOCKED (kembali ke posisi awal...)"
+                        } else {
+                            "Status: UNLOCKED (direset manual)"
+                        }
                     }
                 }
             }
@@ -551,31 +570,56 @@ class MainActivity : AppCompatActivity() {
     private fun cancelReverseHome() {
         isReversingHome = false
         reverseUntilTime = 0L
+        reverseTurnUntilTime = 0L
+        reverseTurnCommand = "DIAM"
     }
 
     private fun startReverseHomeIfNeeded(now: Long): Boolean {
-        if (netForwardBalance < minForwardBalanceToReverse) {
+        val hasForward = netForwardBalance >= minForwardBalanceToReverse
+        val hasTurn = abs(netTurnBalance) >= 0.15f
+
+        if (!hasForward && !hasTurn) {
             netForwardBalance = 0f
+            netTurnBalance = 0f
             cancelReverseHome()
             return false
         }
 
-        val durationMs = (netForwardBalance * 1000f).toLong().coerceIn(250L, maxReverseDurationMs)
-        reverseUntilTime = now + durationMs
+        val reverseMs = if (hasForward) {
+            (netForwardBalance * 1000f).toLong().coerceIn(300L, maxReverseDurationMs)
+        } else {
+            0L
+        }
+
+        val turnMs = if (hasTurn) {
+            (abs(netTurnBalance) * 800f).toLong().coerceIn(200L, 1500L)
+        } else {
+            0L
+        }
+
+        reverseTurnCommand = when {
+            netTurnBalance > 0.15f -> "KIRI"
+            netTurnBalance < -0.15f -> "KANAN"
+            else -> "DIAM"
+        }
+
+        reverseTurnUntilTime = now + turnMs
+        reverseUntilTime = reverseTurnUntilTime + reverseMs
         isReversingHome = true
+
         netForwardBalance = 0f
+        netTurnBalance = 0f
         return true
     }
 
-    private fun updateForwardBalance(command: String, dtSec: Float) {
+    private fun updateMotionBalance(command: String, dtSec: Float) {
         if (dtSec <= 0f) return
-        val clampedDt = dtSec.coerceAtMost(0.25f)
+        val clampedDt = dtSec.coerceAtMost(1.0f)
         when (command) {
-            "MAJU" -> netForwardBalance = (netForwardBalance + clampedDt).coerceIn(0f, 3.0f)
+            "MAJU" -> netForwardBalance = (netForwardBalance + clampedDt).coerceIn(0f, 3.5f)
             "MUNDUR" -> netForwardBalance = (netForwardBalance - clampedDt).coerceAtLeast(0f)
-            else -> {
-                netForwardBalance = (netForwardBalance - clampedDt * 0.15f).coerceAtLeast(0f)
-            }
+            "KANAN" -> netTurnBalance = (netTurnBalance + clampedDt).coerceIn(-2.0f, 2.0f)
+            "KIRI" -> netTurnBalance = (netTurnBalance - clampedDt).coerceIn(-2.0f, 2.0f)
         }
     }
 
@@ -645,9 +689,13 @@ class MainActivity : AppCompatActivity() {
                     lockStatusMsg = "Status: UNLOCKED (tunjukkan 5 jari untuk mengunci)"
                 }
 
-                // Jika sedang mundur kembali ke posisi sebelumnya setelah target hilang
+                // Jika sedang kembali ke posisi semula setelah target hilang / tidak ke-lock
                 if (isReversingHome) {
-                    if (now < reverseUntilTime) {
+                    if (now < reverseTurnUntilTime && reverseTurnCommand != "DIAM") {
+                        command = reverseTurnCommand
+                        val sisaTotal = ((reverseUntilTime - now) / 1000f)
+                        lockStatusMsg = String.format("Status: Koreksi arah awal (%.1f dtk)", sisaTotal)
+                    } else if (now < reverseUntilTime) {
                         command = "MUNDUR"
                         val sisaMundur = ((reverseUntilTime - now) / 1000f)
                         lockStatusMsg = String.format("Status: Mundur ke posisi awal (%.1f dtk)", sisaMundur)
@@ -666,6 +714,8 @@ class MainActivity : AppCompatActivity() {
                     lastTargetBox = RectF(trackedBox)
                     lastTargetX = trackedBox.centerX()
                     lastTargetY = trackedBox.centerY()
+                    lastTargetWidth = 0.8f * lastTargetWidth + 0.2f * trackedBox.width()
+                    lastTargetHeight = 0.8f * lastTargetHeight + 0.2f * trackedBox.height()
                     lastTargetSeenTime = now
 
                     val checkInterval = if (consecutivePalmCount > 0 || waitingHandRelease) {
@@ -690,8 +740,17 @@ class MainActivity : AppCompatActivity() {
                     }
 
                     if (unlockedNow) {
-                        command = "DIAM"
-                        lockStatusMsg = "Status: UNLOCKED (dibuka dengan 5 jari)"
+                        if (startReverseHomeIfNeeded(now)) {
+                            command = if (now < reverseTurnUntilTime && reverseTurnCommand != "DIAM") {
+                                reverseTurnCommand
+                            } else {
+                                "MUNDUR"
+                            }
+                            lockStatusMsg = "Status: UNLOCKED (kembali ke posisi awal)"
+                        } else {
+                            command = "DIAM"
+                            lockStatusMsg = "Status: UNLOCKED (dibuka dengan 5 jari)"
+                        }
                     } else {
                         val rawX = trackedBox.centerX()
                         val smoothX = smoothedCenterX?.let { emaAlpha * rawX + (1f - emaAlpha) * it } ?: rawX
@@ -730,7 +789,7 @@ class MainActivity : AppCompatActivity() {
                             else -> "MAJU"
                         }
 
-                        updateForwardBalance(command, dtSec)
+                        updateMotionBalance(command, dtSec)
 
                         lockStatusMsg = if (!waitingHandRelease && consecutivePalmCount > 0) {
                             "Status: LOCKED (menahan 5 jari untuk unlock...)"
@@ -744,9 +803,13 @@ class MainActivity : AppCompatActivity() {
                     if (lostMs > targetLostTimeoutMs) {
                         unlockTarget(playBeep = true, requireRelease = false)
                         if (startReverseHomeIfNeeded(now)) {
-                            command = "MUNDUR"
+                            command = if (now < reverseTurnUntilTime && reverseTurnCommand != "DIAM") {
+                                reverseTurnCommand
+                            } else {
+                                "MUNDUR"
+                            }
                             val sisaMundur = ((reverseUntilTime - now) / 1000f)
-                            lockStatusMsg = String.format("Status: Target hilang, mundur (%.1f dtk)", sisaMundur)
+                            lockStatusMsg = String.format("Status: Target hilang, kembali (%.1f dtk)", sisaMundur)
                         } else {
                             command = "DIAM"
                             lockStatusMsg = "Status: UNLOCKED (target keluar frame)"
@@ -917,19 +980,16 @@ class MainActivity : AppCompatActivity() {
         width: Float,
         height: Float
     ): RectF? {
-        if (personBoxes.isEmpty()) return null
+        if (personBoxes.isEmpty() || palms.isEmpty()) return null
         val (px, py) = palms.first()
 
+        // Wajib: 5 jari berada di dalam atau menempel langsung pada bounding box orang tersebut
         val containing = personBoxes.filter { isPointNearTarget(px, py, it, width, height) }
-        if (containing.isNotEmpty()) {
-            return containing.minByOrNull { hypot(it.centerX() - px, it.centerY() - py) }
-        }
+        if (containing.isEmpty()) return null
 
-        val nearest = personBoxes.minByOrNull { hypot(it.centerX() - px, it.centerY() - py) }
-        if (nearest != null && hypot(nearest.centerX() - px, nearest.centerY() - py) <= width * 0.45f) {
-            return nearest
+        return containing.minByOrNull {
+            hypot((it.centerX() - px) * 1.5f, it.centerY() - py)
         }
-        return null
     }
 
     private fun isPointNearTarget(
@@ -949,15 +1009,32 @@ class MainActivity : AppCompatActivity() {
 
     private fun matchLockedPerson(personBoxes: List<RectF>, width: Float): RectF? {
         if (personBoxes.isEmpty()) return null
-        val refBox = lastTargetBox
-        val maxJump = maxOf(width * 0.42f, (refBox?.width() ?: 0f) * 1.0f)
+        val refBox = lastTargetBox ?: return null
+
+        // Batas perpindahan maksimal per frame diperketat agar tidak pindah ke orang lain di keramaian
+        val maxJump = maxOf(width * 0.28f, lastTargetWidth * 0.65f)
 
         var bestBox: RectF? = null
-        var bestDist = Float.MAX_VALUE
+        var bestScore = Float.MAX_VALUE
+
         for (box in personBoxes) {
             val dist = hypot(box.centerX() - lastTargetX, box.centerY() - lastTargetY)
-            if (dist < bestDist && dist <= maxJump) {
-                bestDist = dist
+            if (dist > maxJump) continue
+
+            // Filter konsistensi ukuran bounding box target
+            val widthRatio = if (lastTargetWidth > 0f) box.width() / lastTargetWidth else 1f
+            val heightRatio = if (lastTargetHeight > 0f) box.height() / lastTargetHeight else 1f
+            if (widthRatio !in 0.55f..1.65f || heightRatio !in 0.55f..1.65f) continue
+
+            // Wajib beririsan dengan posisi kotak terakhir agar tidak menyambar orang yang lewat
+            val hasOverlap = RectF.intersects(refBox, box)
+            if (!hasOverlap && dist > lastTargetWidth * 0.5f) continue
+
+            val sizePenalty = (abs(1f - widthRatio) + abs(1f - heightRatio)) * (width * 0.25f)
+            val score = dist + sizePenalty
+
+            if (score < bestScore) {
+                bestScore = score
                 bestBox = box
             }
         }
@@ -969,10 +1046,13 @@ class MainActivity : AppCompatActivity() {
         lastTargetBox = RectF(box)
         lastTargetX = box.centerX()
         lastTargetY = box.centerY()
+        lastTargetWidth = box.width()
+        lastTargetHeight = box.height()
         smoothedCenterX = box.centerX()
         lastTargetSeenTime = now
         currentTurnState = "CENTER"
         netForwardBalance = 0f
+        netTurnBalance = 0f
 
         val initialWidthRatio = box.width() / frameWidth
         widthHistory.clear()
@@ -992,6 +1072,8 @@ class MainActivity : AppCompatActivity() {
         val wasLocked = isLocked
         isLocked = false
         lastTargetBox = null
+        lastTargetWidth = 0f
+        lastTargetHeight = 0f
         smoothedCenterX = null
         currentTurnState = "CENTER"
 
