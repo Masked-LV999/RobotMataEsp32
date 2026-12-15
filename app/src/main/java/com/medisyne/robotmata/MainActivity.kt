@@ -66,10 +66,6 @@ class MainActivity : AppCompatActivity() {
     private val targetLostTimeoutMs = 1800L  // Lepas kunci otomatis jika target hilang > 1.8 detik
     private val emaAlpha = 0.75f             // Smoothing horizontal stabil & sigap
 
-    // Parameter kembali ke posisi semula saat target hilang / lepas lock
-    private val maxReverseDurationMs = 3500L
-    private val minForwardBalanceToReverse = 0.15f
-
     // Filter jarak: Median 3 frame + Hysteresis 5%
     private val widthMedianWindow = 3
     private val distanceHysteresisGap = 0.05f
@@ -102,17 +98,8 @@ class MainActivity : AppCompatActivity() {
     private var lastTargetHeight = 0f
     private var lastTargetBox: RectF? = null
     private var lastTargetSeenTime = 0L
-    private var lastFrameProcessTime = 0L
     private var smoothedCenterX: Float? = null
     private var currentTurnState = "CENTER"
-
-    // Jejak maju & belok untuk kembali ke posisi semula
-    private var netForwardBalance = 0f
-    private var netTurnBalance = 0f
-    private var isReversingHome = false
-    private var reverseUntilTime = 0L
-    private var reverseTurnUntilTime = 0L
-    private var reverseTurnCommand = "DIAM"
 
     // State filter jarak
     private val widthHistory = ArrayDeque<Float>(widthMedianWindow)
@@ -279,28 +266,13 @@ class MainActivity : AppCompatActivity() {
             text = "Lepas Kunci Target (Manual)"
             setOnClickListener {
                 cameraExecutor.execute {
-                    val now = System.currentTimeMillis()
                     unlockTarget(playBeep = true, requireRelease = false)
-                    val startedReverse = startReverseHomeIfNeeded(now)
-                    val initialCmd = if (startedReverse) {
-                        if (now < reverseTurnUntilTime && reverseTurnCommand != "DIAM") {
-                            reverseTurnCommand
-                        } else {
-                            "MUNDUR"
-                        }
-                    } else {
-                        "DIAM"
-                    }
-                    sendUdp(initialCmd, activeTargetIp(), currentMode == "BROADCAST")
-                    lastSentCommand = initialCmd
-                    lastUdpSendTime = now
+                    sendUdp("DIAM", activeTargetIp(), currentMode == "BROADCAST")
+                    lastSentCommand = "DIAM"
+                    lastUdpSendTime = System.currentTimeMillis()
                     runOnUiThread {
-                        statusText.text = "Perintah: $initialCmd"
-                        lockInfoText.text = if (startedReverse) {
-                            "Status: UNLOCKED (kembali ke posisi awal...)"
-                        } else {
-                            "Status: UNLOCKED (direset manual)"
-                        }
+                        statusText.text = "Perintah: DIAM"
+                        lockInfoText.text = "Status: UNLOCKED (direset manual)"
                     }
                 }
             }
@@ -567,67 +539,8 @@ class MainActivity : AppCompatActivity() {
         }, ContextCompat.getMainExecutor(this))
     }
 
-    private fun cancelReverseHome() {
-        isReversingHome = false
-        reverseUntilTime = 0L
-        reverseTurnUntilTime = 0L
-        reverseTurnCommand = "DIAM"
-    }
-
-    private fun startReverseHomeIfNeeded(now: Long): Boolean {
-        val hasForward = netForwardBalance >= minForwardBalanceToReverse
-        val hasTurn = abs(netTurnBalance) >= 0.15f
-
-        if (!hasForward && !hasTurn) {
-            netForwardBalance = 0f
-            netTurnBalance = 0f
-            cancelReverseHome()
-            return false
-        }
-
-        val reverseMs = if (hasForward) {
-            (netForwardBalance * 1000f).toLong().coerceIn(300L, maxReverseDurationMs)
-        } else {
-            0L
-        }
-
-        val turnMs = if (hasTurn) {
-            (abs(netTurnBalance) * 800f).toLong().coerceIn(200L, 1500L)
-        } else {
-            0L
-        }
-
-        reverseTurnCommand = when {
-            netTurnBalance > 0.15f -> "KIRI"
-            netTurnBalance < -0.15f -> "KANAN"
-            else -> "DIAM"
-        }
-
-        reverseTurnUntilTime = now + turnMs
-        reverseUntilTime = reverseTurnUntilTime + reverseMs
-        isReversingHome = true
-
-        netForwardBalance = 0f
-        netTurnBalance = 0f
-        return true
-    }
-
-    private fun updateMotionBalance(command: String, dtSec: Float) {
-        if (dtSec <= 0f) return
-        val clampedDt = dtSec.coerceAtMost(1.0f)
-        when (command) {
-            "MAJU" -> netForwardBalance = (netForwardBalance + clampedDt).coerceIn(0f, 3.5f)
-            "MUNDUR" -> netForwardBalance = (netForwardBalance - clampedDt).coerceAtLeast(0f)
-            "KANAN" -> netTurnBalance = (netTurnBalance + clampedDt).coerceIn(-2.0f, 2.0f)
-            "KIRI" -> netTurnBalance = (netTurnBalance - clampedDt).coerceIn(-2.0f, 2.0f)
-        }
-    }
-
     private fun processFrame(imageProxy: ImageProxy) {
         val now = System.currentTimeMillis()
-        val dtSec = if (lastFrameProcessTime > 0L) (now - lastFrameProcessTime) / 1000f else 0f
-        lastFrameProcessTime = now
-
         var rawBitmap: Bitmap? = null
         var prepared: Bitmap? = null
         var dispatchedAsyncCrop = false
@@ -675,7 +588,6 @@ class MainActivity : AppCompatActivity() {
                         val personBoxes = detectPersonBoxes(mpImage)
                         val matched = findPersonForPalm(openPalms, personBoxes, width, height)
                         if (matched != null) {
-                            cancelReverseHome()
                             lockTarget(matched, width, now)
                             lockStatusMsg = "Status: LOCKED (target dikunci!)"
                         } else {
@@ -688,29 +600,12 @@ class MainActivity : AppCompatActivity() {
                     palmHoldStartTime = 0L
                     lockStatusMsg = "Status: UNLOCKED (tunjukkan 5 jari untuk mengunci)"
                 }
-
-                // Jika sedang kembali ke posisi semula setelah target hilang / tidak ke-lock
-                if (isReversingHome) {
-                    if (now < reverseTurnUntilTime && reverseTurnCommand != "DIAM") {
-                        command = reverseTurnCommand
-                        val sisaTotal = ((reverseUntilTime - now) / 1000f)
-                        lockStatusMsg = String.format("Status: Koreksi arah awal (%.1f dtk)", sisaTotal)
-                    } else if (now < reverseUntilTime) {
-                        command = "MUNDUR"
-                        val sisaMundur = ((reverseUntilTime - now) / 1000f)
-                        lockStatusMsg = String.format("Status: Mundur ke posisi awal (%.1f dtk)", sisaMundur)
-                    } else {
-                        cancelReverseHome()
-                        command = "DIAM"
-                    }
-                }
             } else {
                 // === MODE MENGIKUTI (LOCKED) ===
                 val personBoxes = detectPersonBoxes(mpImage)
                 val trackedBox = matchLockedPerson(personBoxes, width)
 
                 if (trackedBox != null) {
-                    cancelReverseHome()
                     lastTargetBox = RectF(trackedBox)
                     lastTargetX = trackedBox.centerX()
                     lastTargetY = trackedBox.centerY()
@@ -740,17 +635,8 @@ class MainActivity : AppCompatActivity() {
                     }
 
                     if (unlockedNow) {
-                        if (startReverseHomeIfNeeded(now)) {
-                            command = if (now < reverseTurnUntilTime && reverseTurnCommand != "DIAM") {
-                                reverseTurnCommand
-                            } else {
-                                "MUNDUR"
-                            }
-                            lockStatusMsg = "Status: UNLOCKED (kembali ke posisi awal)"
-                        } else {
-                            command = "DIAM"
-                            lockStatusMsg = "Status: UNLOCKED (dibuka dengan 5 jari)"
-                        }
+                        command = "DIAM"
+                        lockStatusMsg = "Status: UNLOCKED (dibuka dengan 5 jari)"
                     } else {
                         val rawX = trackedBox.centerX()
                         val smoothX = smoothedCenterX?.let { emaAlpha * rawX + (1f - emaAlpha) * it } ?: rawX
@@ -789,8 +675,6 @@ class MainActivity : AppCompatActivity() {
                             else -> "MAJU"
                         }
 
-                        updateMotionBalance(command, dtSec)
-
                         lockStatusMsg = if (!waitingHandRelease && consecutivePalmCount > 0) {
                             "Status: LOCKED (menahan 5 jari untuk unlock...)"
                         } else {
@@ -802,18 +686,8 @@ class MainActivity : AppCompatActivity() {
                     val lostMs = now - lastTargetSeenTime
                     if (lostMs > targetLostTimeoutMs) {
                         unlockTarget(playBeep = true, requireRelease = false)
-                        if (startReverseHomeIfNeeded(now)) {
-                            command = if (now < reverseTurnUntilTime && reverseTurnCommand != "DIAM") {
-                                reverseTurnCommand
-                            } else {
-                                "MUNDUR"
-                            }
-                            val sisaMundur = ((reverseUntilTime - now) / 1000f)
-                            lockStatusMsg = String.format("Status: Target hilang, kembali (%.1f dtk)", sisaMundur)
-                        } else {
-                            command = "DIAM"
-                            lockStatusMsg = "Status: UNLOCKED (target keluar frame)"
-                        }
+                        command = "DIAM"
+                        lockStatusMsg = "Status: UNLOCKED (target hilang)"
                     } else {
                         command = "DIAM"
                         val sisa = ((targetLostTimeoutMs - lostMs) / 1000f)
@@ -1051,8 +925,6 @@ class MainActivity : AppCompatActivity() {
         smoothedCenterX = box.centerX()
         lastTargetSeenTime = now
         currentTurnState = "CENTER"
-        netForwardBalance = 0f
-        netTurnBalance = 0f
 
         val initialWidthRatio = box.width() / frameWidth
         widthHistory.clear()
